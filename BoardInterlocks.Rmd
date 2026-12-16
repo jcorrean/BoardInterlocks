@@ -1,0 +1,151 @@
+---
+title: "Board interlocks en Mexico, 2001-2011"
+subtitle: "Exploracion de redes y ERGM bipartito"
+author: "Juan Carlos Correa Nunez"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+## Objetivo y cautelas
+
+Este documento analiza las matrices consejero-empresa (2001-2011) y ajusta un ERGM bipartito exploratorio de 2011. Las redes empresa-empresa son proyecciones de las afiliaciones. Los ceros pueden reflejar ausencia de cobertura y los nombres de consejeros requieren depuracion longitudinal. No se interpretan coeficientes como efectos causales.
+
+Coloque `two mode 2001-2011.xlsx` junto al archivo Rmd. Al tejerlo, se crea la carpeta `resultados_interlocks`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, warning=TRUE, message=TRUE)
+```
+
+## Paquetes y datos
+
+```{r datos}
+paquetes <- c("readxl", "igraph", "network", "ergm", "ggplot2", "knitr")
+faltantes <- paquetes[!vapply(paquetes, requireNamespace, logical(1), quietly=TRUE)]
+if(length(faltantes)) install.packages(faltantes, repos="https://cloud.r-project.org")
+library(readxl); library(igraph); library(network); library(ergm); library(ggplot2)
+archivo <- "two mode 2001-2011.xlsx"
+stopifnot(file.exists(archivo))
+salida <- "resultados_interlocks"
+dir.create(salida, showWarnings=FALSE)
+anios <- 2001:2011
+stopifnot(all(as.character(anios) %in% excel_sheets(archivo)))
+
+leer_anio <- function(anio) {
+  d <- as.data.frame(read_excel(archivo, sheet=as.character(anio), .name_repair="minimal"))
+  consejeros <- trimws(as.character(d[[1]]))
+  empresas <- trimws(names(d)[-1])
+  if(anyNA(consejeros) || any(!nzchar(consejeros)) ||
+     anyNA(empresas) || any(!nzchar(empresas)) || anyDuplicated(empresas))
+    stop("Identificadores invalidos en ", anio)
+  if(anyDuplicated(consejeros)) warning("Nombres repetidos en ", anio, "; revisar homonimos")
+  x <- as.matrix(d[-1]); storage.mode(x) <- "numeric"
+  if(anyNA(x) || !all(x %in% c(0,1))) stop("Datos no binarios o faltantes en ",anio)
+  dimnames(x) <- list(make.unique(consejeros), empresas)
+  x
+}
+B <- setNames(lapply(anios, leer_anio), as.character(anios))
+```
+
+## Resumen anual y proyecciones
+
+```{r resumen}
+resumir <- function(x, anio) {
+  w <- crossprod(x); diag(w) <- 0
+  a <- w > 0
+  g <- graph_from_adjacency_matrix(a, mode="undirected", diag=FALSE)
+  data.frame(anio=anio, consejeros_activos=sum(rowSums(x)>0),
+    empresas_activas=sum(colSums(x)>0), afiliaciones=sum(x),
+    consejeros_interlock=sum(rowSums(x)>=2),
+    pares_empresas_interlock=sum(a[upper.tri(a)]),
+    intensidad_interlocks=sum(w[upper.tri(w)]),
+    densidad_proyeccion=mean(a[upper.tri(a)]),
+    transitividad=transitivity(g, type="global", isolates="zero"))
+}
+resumen <- do.call(rbind, Map(resumir, B, anios))
+write.csv(resumen, file.path(salida,"resumen_anual.csv"), row.names=FALSE)
+knitr::kable(resumen, digits=3)
+```
+
+```{r grafico}
+g <- ggplot(resumen, aes(anio, pares_empresas_interlock)) +
+  geom_line() + geom_point() + scale_x_continuous(breaks=anios) +
+  labs(x="Anio", y="Pares de empresas con interlock", title="Evolucion de interlocks observados") +
+  theme_minimal()
+print(g)
+ggsave(file.path(salida,"evolucion.png"),g,width=9,height=5)
+```
+
+## Persistencia descriptiva de interlocks
+
+```{r transiciones}
+transiciones <- do.call(rbind,lapply(2:length(anios), function(i) {
+  p <- B[[i-1]]; q <- B[[i]]
+  if(!identical(colnames(p),colnames(q))) stop("Identificadores empresariales no comparables")
+  a <- crossprod(p)>0; b <- crossprod(q)>0
+  diag(a) <- FALSE; diag(b) <- FALSE
+  ix <- upper.tri(a)
+  data.frame(desde=anios[i-1], hasta=anios[i],
+    nuevos=sum(!a[ix] & b[ix]), persistentes=sum(a[ix] & b[ix]),
+    desaparecidos=sum(a[ix] & !b[ix]))
+}))
+write.csv(transiciones,file.path(salida,"transiciones.csv"),row.names=FALSE)
+knitr::kable(transiciones)
+```
+
+Las transiciones no distinguen cambios reales de vinculos de cambios de cobertura o identificacion. No constituyen un TERGM.
+
+## ERGM bipartito exploratorio, 2011
+
+Se retienen filas y columnas con alguna afiliacion para un primer analisis condicionado a la cobertura observada. Esto altera el universo de riesgo y exige un analisis de sensibilidad antes de publicar.
+
+```{r ergm, cache=TRUE}
+x <- B[["2011"]]
+x <- x[rowSums(x)>0, colSums(x)>0, drop=FALSE]
+nc <- nrow(x); ne <- ncol(x)
+adj <- matrix(0L,nc+ne,nc+ne)
+adj[seq_len(nc),nc+seq_len(ne)] <- x
+adj[nc+seq_len(ne),seq_len(nc)] <- t(x)
+red <- network(adj, directed=FALSE, matrix.type="adjacency", bipartite=nc,
+               loops=FALSE, ignore.eval=TRUE)
+network.vertex.names(red) <- c(paste0("c",seq_len(nc)),paste0("e",seq_len(ne)))
+set.seed(20261216)
+m0 <- ergm(red ~ edges)
+print(summary(m0))
+saveRDS(m0,file.path(salida,"ergm_base_2011.rds"))
+
+# Dos estrellas por modo: concentracion de afiliaciones.
+# La estimacion puede ser inestable o degenerada.
+m1 <- tryCatch(ergm(red ~ edges + b1star(2) + b2star(2),
+                    control=control.ergm(MCMLE.maxit=30)),
+               error=function(e) {message(conditionMessage(e)); NULL})
+if(!is.null(m1)) {
+  print(summary(m1))
+  saveRDS(m1,file.path(salida,"ergm_estrellas_exploratorio.rds"))
+}
+```
+
+## Diagnosticos del modelo ampliado
+
+```{r diagnosticos, eval=TRUE}
+if(exists("m1") && !is.null(m1)) {
+  try(mcmc.diagnostics(m1),silent=TRUE)
+  ajuste <- tryCatch(gof(m1, nsim=100), error=function(e) {
+    message("No se pudo calcular GOF: ",conditionMessage(e)); NULL
+  })
+  if(!is.null(ajuste)) {
+    print(ajuste)
+    plot(ajuste)
+    saveRDS(ajuste,file.path(salida,"gof_2011.rds"))
+  }
+}
+```
+
+## Lectura critica
+
+1. La transitividad de la proyeccion puede surgir mecanicamente cuando un consejero participa en tres o mas empresas.
+2. Los terminos `b1star(2)` y `b2star(2)` describen concentracion de grados, no prueban mecanismos de seleccion.
+3. Antes de un estudio longitudinal, conciliar identidades de consejeros y empresas y verificar el universo observado cada ano.
+4. Revisar convergencia, degeneracion, sensibilidad al universo de nodos y bondad de ajuste antes de interpretar el ERGM ampliado.
+5. Para una contribucion teorica, especificar hipotesis y covariables independientes de la red que permitan contrastar mecanismos alternativos.
